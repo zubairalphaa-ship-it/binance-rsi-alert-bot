@@ -10,7 +10,7 @@ BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
 BASE_URL = "https://fapi.binance.com"
-WS_URL = "wss://fstream.binance.com/stream?streams="
+WS_URL = "wss://fstream.binance.com/market/stream?streams="
 
 INTERVAL = "5m"
 RSI_LENGTH = 14
