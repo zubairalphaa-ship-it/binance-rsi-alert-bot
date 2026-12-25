@@ -95,12 +95,14 @@ async def send_telegram(session, message):
 
             if response.status != 200:
                 print(
-                    "Telegram error:",
+                    "TELEGRAM ERROR:",
                     await response.text()
                 )
+            else:
+                print("Telegram message sent successfully")
 
     except Exception as error:
-        print("Telegram sending error:", error)
+        print("TELEGRAM CONNECTION ERROR:", repr(error))
 
 
 async def get_symbols(session):
@@ -153,7 +155,10 @@ async def load_history(session, symbol, semaphore):
                 states[symbol] = state
 
         except Exception as error:
-            print(f"History error {symbol}: {error}")
+            print(
+                f"HISTORY ERROR {symbol}:",
+                repr(error)
+            )
 
 
 async def process_kline(session, symbol, kline):
@@ -195,11 +200,12 @@ async def process_kline(session, symbol, kline):
             "⚠️ Live candle signal - provisional."
         )
 
-        await send_telegram(session, message)
         print(message)
+        await send_telegram(session, message)
 
     state["previous_rsi"] = current_rsi
 
+    # Update RSI averages only after candle closes.
     if kline["x"]:
         change = price - state["last_close"]
 
@@ -226,51 +232,107 @@ async def websocket_worker(session, symbols):
     url = WS_URL + streams
 
     while True:
+        received_count = 0
+
         try:
             print(
-                f"Connecting WebSocket for "
-                f"{len(symbols)} pairs"
+                f"Connecting WebSocket for {len(symbols)} pairs"
             )
 
             async with session.ws_connect(
-                url, heartbeat=30
+                url,
+                heartbeat=30,
+                autoping=True,
             ) as ws:
+
+                print(
+                    f"WEBSOCKET CONNECTED: {len(symbols)} pairs"
+                )
 
                 async for message in ws:
 
                     if message.type == aiohttp.WSMsgType.TEXT:
-                        data = json.loads(message.data)
-                        payload = data.get("data", {})
+                        try:
+                            data = json.loads(message.data)
+                            payload = data.get("data", {})
 
-                        if payload.get("e") == "kline":
-                            await process_kline(
-                                session,
-                                payload["s"],
-                                payload["k"]
+                            if payload.get("e") == "kline":
+                                received_count += 1
+
+                                if received_count == 1:
+                                    print(
+                                        "FIRST LIVE MARKET DATA:",
+                                        payload.get("s"),
+                                        payload.get("k", {}).get("i")
+                                    )
+
+                                if received_count % 1000 == 0:
+                                    print(
+                                        "Market updates received:",
+                                        received_count
+                                    )
+
+                                await process_kline(
+                                    session,
+                                    payload["s"],
+                                    payload["k"]
+                                )
+
+                        except Exception as error:
+                            print(
+                                "MESSAGE PROCESSING ERROR:",
+                                repr(error)
                             )
 
-                    elif message.type in (
-                        aiohttp.WSMsgType.ERROR,
-                        aiohttp.WSMsgType.CLOSED,
-                    ):
+                    elif message.type == aiohttp.WSMsgType.ERROR:
+                        print(
+                            "WEBSOCKET MESSAGE ERROR:",
+                            repr(ws.exception())
+                        )
                         break
 
-        except Exception as error:
-            print("WebSocket reconnect:", error)
+                    elif message.type == aiohttp.WSMsgType.CLOSED:
+                        print(
+                            "WEBSOCKET CLOSED:",
+                            ws.close_code,
+                            repr(ws.exception())
+                        )
+                        break
 
+                print(
+                    "WEBSOCKET LOOP ENDED. "
+                    "Messages received:",
+                    received_count
+                )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as error:
+            print(
+                "WEBSOCKET CONNECTION ERROR:",
+                repr(error)
+            )
+
+        print("Reconnecting in 5 seconds...")
         await asyncio.sleep(5)
 
 
 async def main():
     connector = aiohttp.TCPConnector(limit=100)
 
+    timeout = aiohttp.ClientTimeout(total=30)
+
     async with aiohttp.ClientSession(
-        connector=connector
+        connector=connector,
+        timeout=timeout,
     ) as session:
 
         print("Loading Binance USDT perpetual pairs...")
 
         symbols = await get_symbols(session)
+
+        print("Eligible pairs found:", len(symbols))
 
         semaphore = asyncio.Semaphore(8)
 
@@ -292,8 +354,8 @@ async def main():
         await send_telegram(
             session,
             "✅ Binance RSI Alert Bot started!\n"
-            f"Monitoring {len(active_symbols)} "
-            "USDT perpetual pairs.\n"
+            f"Monitoring {len(active_symbols)} USDT "
+            "perpetual pairs.\n"
             "Timeframe: 5m | RSI: 14 | Level: 7"
         )
 
@@ -301,6 +363,8 @@ async def main():
             active_symbols[i:i + BATCH_SIZE]
             for i in range(0, len(active_symbols), BATCH_SIZE)
         ]
+
+        print("Total WebSocket connections:", len(batches))
 
         await asyncio.gather(*[
             websocket_worker(session, batch)
